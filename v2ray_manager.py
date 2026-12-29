@@ -217,7 +217,6 @@ def build_xray_config(
             stream["security"] = "tls"
             tls_settings: Dict[str, Any] = {
                 "serverName": sni,
-                "allowInsecure": True,
                 "fingerprint": (node.get("fp") or "chrome").strip(),
             }
             alpn = (node.get("alpn") or "").strip()
