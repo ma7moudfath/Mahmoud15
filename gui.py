@@ -216,12 +216,14 @@ class PyCustomTunnelApp(tk.Tk):
         self.enable_socks_var = tk.BooleanVar(value=True)
         self.enable_http_var = tk.BooleanVar(value=True)
         self.auto_sys_proxy_var = tk.BooleanVar(value=False)
+        self.auto_reconnect_var = tk.BooleanVar(value=True)
 
         for label, var in [
             ("Use Remote HTTP Proxy (SSH)", self.use_proxy_var),
             ("Enable Local SOCKS5 Proxy (127.0.0.1)", self.enable_socks_var),
             ("Enable Local HTTP Proxy (127.0.0.1)", self.enable_http_var),
             ("Auto Windows System Proxy on Connect", self.auto_sys_proxy_var),
+            ("Auto-Reconnect on Drop (SSH)", self.auto_reconnect_var),
         ]:
             tk.Checkbutton(opts_card, text=label, variable=var, bg=BG_CARD, fg=FG_TEXT, selectcolor=BG_INPUT,
                            activebackground=BG_CARD, activeforeground=FG_TEXT, font=("Segoe UI", 9)).pack(anchor="w", pady=2)
@@ -534,6 +536,7 @@ class PyCustomTunnelApp(tk.Tk):
             "enable_socks": self.enable_socks_var.get(),
             "enable_http_proxy": self.enable_http_var.get(),
             "auto_sys_proxy": self.auto_sys_proxy_var.get(),
+            "auto_reconnect": self.auto_reconnect_var.get(),
             "dns_server": self.dns_var.get().strip() or "1.1.1.1",
         }
 
@@ -575,6 +578,7 @@ class PyCustomTunnelApp(tk.Tk):
         self.enable_socks_var.set(bool(cfg.get("enable_socks", True)))
         self.enable_http_var.set(bool(cfg.get("enable_http_proxy", True)))
         self.auto_sys_proxy_var.set(bool(cfg.get("auto_sys_proxy", False)))
+        self.auto_reconnect_var.set(bool(cfg.get("auto_reconnect", True)))
         self.dns_var.set(cfg.get("dns_server", "1.1.1.1"))
 
     def _load_last_config(self):

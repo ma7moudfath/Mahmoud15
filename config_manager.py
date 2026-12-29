@@ -48,7 +48,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_sys_proxy": False,
     "dns_server": "1.1.1.1",
     "connect_timeout": 15,
-    "keepalive_interval": 30,
+    "keepalive_interval": 10,
+    "auto_reconnect": True,
     "custom_ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
 }
 

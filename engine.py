@@ -390,6 +390,10 @@ class TunnelEngine:
     def _open_tcp(self, host: str, port: int, timeout: int) -> socket.socket:
         sock = socket.create_connection((host, port), timeout=timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except Exception:
+            pass
         return sock
 
     def _wrap_ssl(self, sock: socket.socket, sni: str, fallback_host: str) -> socket.socket:
@@ -453,7 +457,8 @@ class TunnelEngine:
         ssh_pass = config.get("ssh_pass", "")
         mode = config.get("mode", "SSH Direct")
         timeout = int(config.get("connect_timeout", 15))
-        keepalive = int(config.get("keepalive_interval", 30))
+        keepalive = int(config.get("keepalive_interval", 10))
+        auto_reconnect = bool(config.get("auto_reconnect", True))
 
         if not ssh_host or not ssh_user:
             self._log("SSH Host and Username are required.", "ERROR")
@@ -522,7 +527,13 @@ class TunnelEngine:
 
             while not self._stop_event.is_set():
                 if not transport.is_active():
-                    self._log("SSH transport dropped.", "ERROR")
+                    texc = None
+                    try:
+                        texc = transport.get_exception()
+                    except Exception:
+                        pass
+                    reason = f" ({texc})" if texc else ""
+                    self._log(f"SSH transport dropped{reason}.", "ERROR")
                     break
                 time.sleep(0.5)
 
@@ -530,8 +541,39 @@ class TunnelEngine:
             if not self._stop_event.is_set():
                 self._log(f"Connection failed: {exc}", "ERROR")
         finally:
+            # Close old transport/sockets cleanly before deciding to reconnect
+            for srv in list(self._proxy_servers):
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+            self._proxy_servers.clear()
+            if self._transport:
+                try:
+                    self._transport.close()
+                except Exception:
+                    pass
+                self._transport = None
+            if self._raw_sock:
+                try:
+                    self._raw_sock.close()
+                except Exception:
+                    pass
+                self._raw_sock = None
+
             if not self._stop_event.is_set():
-                self.stop()
+                if auto_reconnect:
+                    self.connected = False
+                    self.status_cb("Reconnecting...", False)
+                    self._log("Auto-reconnect in 3s...", "WARN")
+                    for _ in range(6):
+                        if self._stop_event.is_set():
+                            return
+                        time.sleep(0.5)
+                    if not self._stop_event.is_set():
+                        self._run_ssh(config)
+                else:
+                    self.stop()
 
     def _start_socks5_server(self, host: str, port: int) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
