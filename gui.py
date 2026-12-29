@@ -426,6 +426,10 @@ class PyCustomTunnelApp(tk.Tk):
         self._entry(c, self.xray_path_var).grid(row=7, column=0, sticky="ew", ipady=4, pady=(2, 2))
         tk.Button(c, text="Browse", command=self._browse_xray, bg=BG_INPUT, fg=FG_TEXT, relief="flat", padx=10, pady=4).grid(row=7, column=1, padx=(8, 0))
 
+        tk.Label(c, text="SSH Keep-Alive Interval (sec, 0 = off)", bg=BG_CARD, fg=FG_TEXT, font=("Segoe UI", 9, "bold")).grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.keepalive_var = tk.StringVar(value="15")
+        self._entry(c, self.keepalive_var).grid(row=9, column=0, columnspan=2, sticky="ew", ipady=4, pady=(2, 2))
+
         c.columnconfigure(0, weight=3)
         c.columnconfigure(1, weight=1)
 
@@ -538,6 +542,7 @@ class PyCustomTunnelApp(tk.Tk):
             "auto_sys_proxy": self.auto_sys_proxy_var.get(),
             "auto_reconnect": self.auto_reconnect_var.get(),
             "dns_server": self.dns_var.get().strip() or "1.1.1.1",
+            "keepalive_interval": self._int_or(self.keepalive_var.get(), 15),
         }
 
     def _apply_config(self, cfg: Dict):
@@ -580,6 +585,7 @@ class PyCustomTunnelApp(tk.Tk):
         self.auto_sys_proxy_var.set(bool(cfg.get("auto_sys_proxy", False)))
         self.auto_reconnect_var.set(bool(cfg.get("auto_reconnect", True)))
         self.dns_var.set(cfg.get("dns_server", "1.1.1.1"))
+        self.keepalive_var.set(str(cfg.get("keepalive_interval", 15)))
 
     def _load_last_config(self):
         try:

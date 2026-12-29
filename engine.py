@@ -1,3 +1,4 @@
+import logging
 import random
 import re
 import select
@@ -188,6 +189,151 @@ class SystemProxyHelper:
             pass
 
 
+
+class _ParamikoLogHandler(logging.Handler):
+    def __init__(self, log_cb: LogCallback):
+        super().__init__()
+        self._log_cb = log_cb
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            # Only surface informative/warning/error lines
+            if record.levelno >= logging.ERROR:
+                self._log_cb(f"[SSH] {msg}", "ERROR")
+            elif record.levelno >= logging.WARNING:
+                self._log_cb(f"[SSH] {msg}", "WARN")
+            elif any(k in msg.lower() for k in ("disconnect", "eof", "reset", "closed", "reject", "banner", "timeout")):
+                self._log_cb(f"[SSH] {msg}", "INFO")
+        except Exception:
+            pass
+
+
+class _ThreadSafeTLSBridge:
+    """
+    Fixes Python OpenSSL TLSv1.3 thread-safety crash with Paramiko!
+    OpenSSL SSLSocket cannot safely run concurrent recv() (Paramiko reader thread)
+    and send() (Paramiko writer/relay threads) from different threads at the same time.
+    This bridge owns the SSLSocket in ONE single thread and exposes a normal full-duplex
+    OS socketpair endpoint to Paramiko so heavy simultaneous upload/download never drops.
+    """
+
+    def __init__(self, tls_sock: ssl.SSLSocket, stop_event: threading.Event):
+        self.tls_sock = tls_sock
+        self.stop_event = stop_event
+        self._closed = False
+        self.local_paramiko_sock, self._bridge_sock = socket.socketpair()
+        self.local_paramiko_sock.setblocking(True)
+        self._bridge_sock.setblocking(False)
+        self.tls_sock.setblocking(False)
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        to_tls = bytearray()
+        to_plain = bytearray()
+        tls_eof = False
+        plain_eof = False
+
+        try:
+            while not self.stop_event.is_set() and not self._closed:
+                rlist = []
+                wlist = []
+
+                if not tls_eof and len(to_plain) < 262144:
+                    rlist.append(self.tls_sock)
+                if not plain_eof and len(to_tls) < 262144:
+                    rlist.append(self._bridge_sock)
+
+                if to_tls:
+                    wlist.append(self.tls_sock)
+                if to_plain:
+                    wlist.append(self._bridge_sock)
+
+                # If TLS has buffered decrypted bytes internally, drain immediately
+                pending = 0
+                try:
+                    pending = self.tls_sock.pending()
+                except Exception:
+                    pending = 0
+
+                if pending > 0 and len(to_plain) < 262144:
+                    try:
+                        chunk = self.tls_sock.recv(32768)
+                        if chunk:
+                            to_plain.extend(chunk)
+                        else:
+                            tls_eof = True
+                    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                        pass
+                    except Exception:
+                        break
+                    continue
+
+                if not rlist and not wlist:
+                    break
+                if (tls_eof and not to_plain) or (plain_eof and not to_tls):
+                    break
+
+                try:
+                    readable, writable, _ = select.select(rlist, wlist, [], 0.25)
+                except Exception:
+                    break
+
+                if self.tls_sock in readable:
+                    try:
+                        chunk = self.tls_sock.recv(32768)
+                        if chunk:
+                            to_plain.extend(chunk)
+                        else:
+                            tls_eof = True
+                    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                        pass
+                    except Exception:
+                        break
+
+                if self._bridge_sock in readable:
+                    try:
+                        chunk = self._bridge_sock.recv(32768)
+                        if chunk:
+                            to_tls.extend(chunk)
+                        else:
+                            plain_eof = True
+                    except BlockingIOError:
+                        pass
+                    except Exception:
+                        break
+
+                if self.tls_sock in writable and to_tls:
+                    try:
+                        sent = self.tls_sock.send(to_tls)
+                        if sent > 0:
+                            del to_tls[:sent]
+                    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                        pass
+                    except Exception:
+                        break
+
+                if self._bridge_sock in writable and to_plain:
+                    try:
+                        sent = self._bridge_sock.send(to_plain)
+                        if sent > 0:
+                            del to_plain[:sent]
+                    except BlockingIOError:
+                        pass
+                    except Exception:
+                        break
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self._closed = True
+        for s in (self._bridge_sock, self.tls_sock):
+            try:
+                s.close()
+            except Exception:
+                pass
+
 class _TunnelSocketWrapper:
     @staticmethod
     def relay(
@@ -241,6 +387,7 @@ class TunnelEngine:
         self._worker_thread: Optional[threading.Thread] = None
         self._transport = None
         self._raw_sock: Optional[socket.socket] = None
+        self._tls_bridge: Optional[_ThreadSafeTLSBridge] = None
         self._proxy_servers: List[socket.socket] = []
 
         self._stats_lock = threading.Lock()
@@ -305,6 +452,13 @@ class TunnelEngine:
             except Exception:
                 pass
             self._transport = None
+
+        if self._tls_bridge:
+            try:
+                self._tls_bridge.close()
+            except Exception:
+                pass
+            self._tls_bridge = None
 
         if self._raw_sock:
             try:
@@ -492,6 +646,16 @@ class TunnelEngine:
             if self._stop_event.is_set():
                 return
 
+            p_logger = logging.getLogger("paramiko.transport")
+            if not any(isinstance(h, _ParamikoLogHandler) for h in p_logger.handlers):
+                p_logger.setLevel(logging.INFO)
+                p_logger.addHandler(_ParamikoLogHandler(self._log))
+
+            if isinstance(sock, ssl.SSLSocket):
+                self._log("Enabling thread-safe TLS bridge for SSH...", "INFO")
+                self._tls_bridge = _ThreadSafeTLSBridge(sock, self._stop_event)
+                sock = self._tls_bridge.local_paramiko_sock
+
             self._log("Starting SSH handshake...", "INFO")
             transport = paramiko.Transport(sock)
             transport.banner_timeout = timeout
@@ -502,11 +666,24 @@ class TunnelEngine:
             if not transport.is_authenticated():
                 raise RuntimeError("SSH authentication failed.")
 
+            # CRITICAL FIX: Remove handshake timeout from the live tunnel socket.
+            # Keeping a 15s read timeout on ssl.SSLSocket causes Paramiko to drop cleanly (EOF/None)
+            # during quiet periods even when the server is still alive.
+            try:
+                sock.settimeout(None)
+            except Exception:
+                pass
+            try:
+                if transport.sock:
+                    transport.sock.settimeout(None)
+            except Exception:
+                pass
+
             if keepalive > 0:
                 transport.set_keepalive(keepalive)
 
             self._transport = transport
-            self._log("SSH authentication successful!", "OK")
+            self._log(f"SSH authentication successful! (keepalive={keepalive}s, timeout=none)", "OK")
 
             if config.get("enable_socks", True):
                 sh = config.get("local_socks_host", "127.0.0.1")
